@@ -10,7 +10,10 @@ ConfigWebServer::ConfigWebServer()
       startTime(0),
       active(false),
       configChanged(false),
-      wifiNetworkCount(0)
+      wifiNetworkCount(0),
+      wifiSetupState(WifiSetupState::Idle),
+      wifiSetupTime(0),
+      restoreOldWifi(false)
 {
 }
 
@@ -68,6 +71,21 @@ void ConfigWebServer::start()
     WiFi.mode(
         WIFI_AP_STA
     );
+
+
+    // Solange die Konfiguration offen ist, darf der ESP nicht im Hintergrund
+    // nach einem nicht erreichbaren WLAN suchen: Das wechselt ständig den
+    // Funkkanal, stört den eigenen AP und lässt den WLAN-Scan fehlschlagen.
+    WiFi.setAutoReconnect(false);
+
+    if (WiFi.status() != WL_CONNECTED)
+    {
+        WiFi.disconnect(false, false);
+    }
+
+
+    wifiSetupState =
+        WifiSetupState::Idle;
 
 
     // -------------------------------------------------------------------------
@@ -147,10 +165,21 @@ void ConfigWebServer::start()
 
     server.on(
         "/wifi",
-        HTTP_GET,
+        HTTP_POST,
         [this]()
         {
             handleWifi();
+        }
+    );
+
+
+    // Wird von der Warteseite abgefragt
+    server.on(
+        "/wifistate",
+        HTTP_GET,
+        [this]()
+        {
+            handleWifiState();
         }
     );
 
@@ -167,13 +196,14 @@ void ConfigWebServer::start()
         HTTP_GET,
         [this]()
         {
-            scanWifi();
+            if (!isWifiSetupRunning())
+            {
+                scanWifi();
 
-            server.send(
-                200,
-                "text/html; charset=utf-8",
-                htmlPage(false)
-            );
+                startTime = millis();
+            }
+
+            redirectToRoot();
         }
     );
 
@@ -243,6 +273,23 @@ void ConfigWebServer::handle()
     server.handleClient();
 
 
+    // "/close" kann den Server gerade beendet haben
+    if (!active)
+        return;
+
+
+    // ------------------------------------------------------------------------
+    // Verbindungsaufbau zum neu gewählten WLAN
+    // ------------------------------------------------------------------------
+
+    if (isWifiSetupRunning())
+    {
+        processWifiSetup();
+
+        return;
+    }
+
+
     // ------------------------------------------------------------------------
     // Timeout prüfen
     // ------------------------------------------------------------------------
@@ -296,6 +343,10 @@ void ConfigWebServer::stop()
     WiFi.softAPdisconnect(
         true
     );
+
+
+    // Im Normalbetrieb nach einem Ausfall wieder selbst verbinden
+    WiFi.setAutoReconnect(true);
 
 
     active =
@@ -515,6 +566,21 @@ void ConfigWebServer::save()
 
 void ConfigWebServer::handleRoot()
 {
+    startTime = millis();
+
+
+    if (isWifiSetupRunning())
+    {
+        server.send(
+            200,
+            "text/html; charset=utf-8",
+            connectingPage()
+        );
+
+        return;
+    }
+
+
     server.send(
         200,
         "text/html; charset=utf-8",
@@ -529,6 +595,9 @@ void ConfigWebServer::handleRoot()
 
 void ConfigWebServer::handleSave()
 {
+    startTime = millis();
+
+
     // =========================================================================
     // SLEEP
     // =========================================================================
@@ -696,19 +765,20 @@ void ConfigWebServer::handleSave()
 
 // ============================================================================
 // WLAN VERBINDEN
+//
+// Nimmt nur den Auftrag entgegen. Verbunden wird danach in handle(), weil der
+// Verbindungsaufbau den Funkkanal des eigenen Access Points wechseln kann und
+// eine erst danach gesendete Antwort das Handy oft nicht mehr erreicht.
 // ============================================================================
 
 void ConfigWebServer::handleWifi()
 {
-    if (
-        !server.hasArg("ssid")
-    )
+    startTime = millis();
+
+
+    if (isWifiSetupRunning())
     {
-        server.send(
-            400,
-            "text/plain",
-            "SSID fehlt"
-        );
+        redirectToRoot();
 
         return;
     }
@@ -718,18 +788,17 @@ void ConfigWebServer::handleWifi()
         server.arg("ssid");
 
 
-    newSSID.trim();
-
-
     if (
         newSSID.length() == 0
     )
     {
-        server.send(
-            400,
-            "text/plain",
-            "SSID ist leer"
-        );
+        wifiSetupState =
+            WifiSetupState::Failed;
+
+        wifiSetupError =
+            "Bitte zuerst ein WLAN auswählen.";
+
+        redirectToRoot();
 
         return;
     }
@@ -738,102 +807,153 @@ void ConfigWebServer::handleWifi()
     // =========================================================================
     // PASSWORT
     //
-    // LEER = altes Passwort behalten
+    // Leer = gespeichertes Passwort, aber nur für das gespeicherte WLAN.
+    // Bei einem anderen WLAN bedeutet leer: offenes Netz ohne Passwort.
     // =========================================================================
 
     String newPassword =
-        String(
-            config.wifiPassword
-        );
+        server.arg("password");
 
 
     if (
-        server.hasArg("password")
+        newPassword.length() == 0 &&
+        newSSID == config.wifiSSID
     )
     {
-        String enteredPassword =
-            server.arg("password");
-
-
-        if (
-            enteredPassword.length() > 0
-        )
-        {
-            newPassword =
-                enteredPassword;
-        }
+        newPassword =
+            config.wifiPassword;
     }
 
 
+    pendingSSID =
+        newSSID;
+
+    pendingPassword =
+        newPassword;
+
+    wifiSetupTime =
+        millis();
+
+    wifiSetupState =
+        WifiSetupState::Requested;
+
+
+    // Umleitung: Neuladen der Seite schickt das Formular nicht erneut ab
+    redirectToRoot();
+}
+
+
+// ============================================================================
+// WLAN EINRICHTUNG: ABLAUF
+// ============================================================================
+
+bool ConfigWebServer::isWifiSetupRunning() const
+{
+    return
+        wifiSetupState == WifiSetupState::Requested ||
+        wifiSetupState == WifiSetupState::Connecting;
+}
+
+
+void ConfigWebServer::processWifiSetup()
+{
+    unsigned long elapsed =
+        millis() - wifiSetupTime;
+
+
+    if (wifiSetupState == WifiSetupState::Requested)
+    {
+        if (elapsed >= WIFI_CONNECT_DELAY_MS)
+        {
+            beginWifiSetup();
+        }
+
+        return;
+    }
+
+
+    wl_status_t status =
+        WiFi.status();
+
+
+    if (
+        status == WL_CONNECTED ||
+        elapsed >= WIFI_CONNECT_TIMEOUT_MS
+    )
+    {
+        finishWifiSetup(status);
+    }
+}
+
+
+void ConfigWebServer::beginWifiSetup()
+{
     Serial.println();
-    Serial.println(
-        "[CONFIG] Versuche WLAN-Verbindung"
-    );
-
-
     Serial.print(
-        "[CONFIG] SSID: "
+        "[CONFIG] Versuche WLAN-Verbindung: "
     );
 
     Serial.println(
-        newSSID
+        pendingSSID
     );
 
 
-    // =========================================================================
-    // TEMPORÄR VERBINDEN
-    //
-    // Die alte Konfiguration wird erst gespeichert,
-    // wenn die Verbindung erfolgreich ist.
-    // =========================================================================
-
-    WiFi.mode(
-        WIFI_AP_STA
-    );
+    restoreOldWifi =
+        WiFi.status() == WL_CONNECTED;
 
 
-    WiFi.begin(
-        newSSID.c_str(),
-        newPassword.c_str()
-    );
+    // Altes WLAN zuerst wirklich trennen. WiFi.begin() tut das nicht sofort,
+    // WiFi.status() würde sonst noch "verbunden" für das alte WLAN melden.
+    WiFi.disconnect(false, false);
 
 
-    unsigned long connectStart =
+    unsigned long disconnectStart =
         millis();
 
 
-    const unsigned long timeout =
-        15000UL;
-
-
     while (
-        WiFi.status() != WL_CONNECTED &&
-        millis() - connectStart < timeout
+        WiFi.status() == WL_CONNECTED &&
+        millis() - disconnectStart < 2000UL
     )
     {
-        server.handleClient();
-
-        delay(250);
-
-        yield();
+        delay(20);
     }
 
 
-    // =========================================================================
-    // ERFOLGREICH
-    // =========================================================================
+    // Während des Versuchs darf das SDK selbst wiederholen
+    WiFi.setAutoReconnect(true);
 
-    if (
-        WiFi.status() == WL_CONNECTED
-    )
+
+    WiFi.begin(
+        pendingSSID.c_str(),
+        pendingPassword.c_str()
+    );
+
+
+    wifiSetupTime =
+        millis();
+
+    wifiSetupState =
+        WifiSetupState::Connecting;
+}
+
+
+void ConfigWebServer::finishWifiSetup(
+    wl_status_t status
+)
+{
+    WiFi.setAutoReconnect(false);
+
+
+    // Ab jetzt wieder die volle Zeit bis zum automatischen Beenden
+    startTime =
+        millis();
+
+
+    if (status == WL_CONNECTED)
     {
-        Serial.println(
-            "[CONFIG] WLAN erfolgreich verbunden"
-        );
-
-
         Serial.print(
-            "[CONFIG] IP: "
+            "[CONFIG] WLAN erfolgreich verbunden, IP: "
         );
 
         Serial.println(
@@ -841,15 +961,11 @@ void ConfigWebServer::handleWifi()
         );
 
 
-        // ---------------------------------------------------------------------
         // Neue Daten erst jetzt speichern
-        // ---------------------------------------------------------------------
-
         setWifiCredentials(
-            newSSID,
-            newPassword
+            pendingSSID,
+            pendingPassword
         );
-
 
         save();
 
@@ -857,71 +973,191 @@ void ConfigWebServer::handleWifi()
         configChanged =
             true;
 
-
-        server.send(
-            200,
-            "text/html; charset=utf-8",
-            htmlPage(true)
+        wifiSetupState =
+            WifiSetupState::Connected;
+    }
+    else
+    {
+        Serial.printf(
+            "[CONFIG] WLAN-Verbindung fehlgeschlagen (Status %d)\n",
+            (int)status
         );
 
 
-        return;
+        wifiSetupError =
+            "Verbindung mit \"" + pendingSSID + "\" fehlgeschlagen: ";
+
+
+        if (status == WL_WRONG_PASSWORD)
+        {
+            wifiSetupError +=
+                "Das Passwort ist falsch.";
+        }
+        else if (status == WL_NO_SSID_AVAIL)
+        {
+            wifiSetupError +=
+                "Das WLAN wurde nicht gefunden "
+                "(nur 2,4 GHz wird unterstützt).";
+        }
+        else
+        {
+            wifiSetupError +=
+                "Bitte Passwort und Empfang prüfen.";
+        }
+
+
+        wifiSetupState =
+            WifiSetupState::Failed;
+
+
+        // Versuch abbrechen, damit der eigene AP stabil bleibt
+        WiFi.disconnect(false, false);
+
+
+        // War vorher ein WLAN verbunden, dorthin zurück
+        if (
+            restoreOldWifi &&
+            strlen(config.wifiSSID) > 0
+        )
+        {
+            WiFi.begin(
+                config.wifiSSID,
+                config.wifiPassword
+            );
+        }
     }
 
 
-    // =========================================================================
-    // FEHLGESCHLAGEN
-    // =========================================================================
+    pendingPassword =
+        "";
+}
 
-    Serial.println(
-        "[CONFIG] WLAN-Verbindung fehlgeschlagen"
+
+// ============================================================================
+// WLAN EINRICHTUNG: SEITEN
+// ============================================================================
+
+void ConfigWebServer::handleWifiState()
+{
+    server.sendHeader(
+        "Cache-Control",
+        "no-store"
     );
-
-
-    // -------------------------------------------------------------------------
-    // Alte Konfiguration bleibt erhalten.
-    // -------------------------------------------------------------------------
 
     server.send(
         200,
-        "text/html; charset=utf-8",
+        "text/plain",
+        isWifiSetupRunning()
+            ? "busy"
+            : "done"
+    );
+}
 
+
+void ConfigWebServer::redirectToRoot()
+{
+    server.sendHeader(
+        "Location",
+        "/"
+    );
+
+    server.send(
+        303,
+        "text/plain",
+        ""
+    );
+}
+
+
+String ConfigWebServer::connectingPage()
+{
+    String html = F(
         "<!DOCTYPE html>"
-
         "<html>"
-
         "<head>"
-
         "<meta charset='UTF-8'>"
-
         "<meta name='viewport' "
         "content='width=device-width,initial-scale=1'>"
-
         "<title>Woerteruhr</title>"
 
+        // Abfrage im Hintergrund: übersteht auch, wenn das Handy den
+        // Access Point kurz verliert.
+        "<script>"
+        "function poll(){"
+            "var x=new XMLHttpRequest();"
+            "x.open('GET','/wifistate');"
+            "x.timeout=4000;"
+            "x.onloadend=function(){"
+                "if(x.status==200&&x.responseText=='done')"
+                    "location.replace('/');"
+                "else setTimeout(poll,2000);"
+            "};"
+            "x.send();"
+        "}"
+        "setTimeout(poll,2000);"
+        "</script>"
+
         "</head>"
+        "<body style='font-family:Arial,sans-serif;margin:20px'>"
+        "<h1>Verbinde...</h1>"
+        "<p>Die Uhr verbindet sich mit <b>"
+    );
 
-        "<body>"
 
-        "<h1>WLAN nicht verbunden</h1>"
+    html +=
+        htmlEscape(pendingSSID);
 
-        "<p>"
-        "Die Verbindung konnte nicht hergestellt werden."
-        "</p>"
 
-        "<p>"
-        "Die bisher gespeicherten WLAN-Daten wurden "
-        "nicht überschrieben."
-        "</p>"
-
-        "<p>"
-        "<a href='/'>Zurück</a>"
-        "</p>"
-
+    html += F(
+        "</b>. Das dauert bis zu 30 Sekunden.</p>"
+        "<p>Falls dein Handy dabei die Verbindung verliert: wieder mit dem "
+        "WLAN <b>WordClock</b> verbinden und "
+        "<a href='/'>diese Seite neu laden</a>.</p>"
         "</body>"
-
         "</html>"
     );
+
+
+    return html;
+}
+
+
+String ConfigWebServer::wifiSetupMessage()
+{
+    if (wifiSetupState == WifiSetupState::Connected)
+    {
+        return
+            "<div class='message connected'>"
+            "✓ Mit \"" + htmlEscape(pendingSSID) +
+            "\" verbunden und gespeichert"
+            "</div>";
+    }
+
+
+    if (wifiSetupState == WifiSetupState::Failed)
+    {
+        return
+            "<div class='message notconnected'>"
+            "✗ " + htmlEscape(wifiSetupError) +
+            "</div>";
+    }
+
+
+    return "";
+}
+
+
+String ConfigWebServer::htmlEscape(
+    String text
+)
+{
+    text.replace("&", "&amp;");
+    text.replace("\"", "&quot;");
+    text.replace("'", "&#39;");
+    text.replace("<", "&lt;");
+    text.replace(">", "&gt;");
+
+    return text;
 }
 
 
@@ -1062,6 +1298,14 @@ void ConfigWebServer::scanWifi()
 
 void ConfigWebServer::handleClose()
 {
+    if (isWifiSetupRunning())
+    {
+        redirectToRoot();
+
+        return;
+    }
+
+
     server.send(
         200,
         "text/html; charset=utf-8",
@@ -1161,27 +1405,6 @@ String ConfigWebServer::getWifiPassword() const
 
 
 // ============================================================================
-// WIFI STATUS TEXT
-// ============================================================================
-
-String ConfigWebServer::wifiStatusText()
-{
-    if (
-        WiFi.status() ==
-        WL_CONNECTED
-    )
-    {
-        return
-            "Verbunden";
-    }
-
-
-    return
-        "Nicht verbunden";
-}
-
-
-// ============================================================================
 // WIFI STATUS CLASS
 // ============================================================================
 
@@ -1240,6 +1463,41 @@ String ConfigWebServer::wifiNetworkOptions()
 
 
     // =========================================================================
+    // Gespeichertes WLAN nicht in Reichweite -> bewusste Auswahl verlangen
+    // =========================================================================
+
+    bool currentFound =
+        false;
+
+
+    for (
+        int i = 0;
+        i < wifiNetworkCount;
+        i++
+    )
+    {
+        if (
+            wifiNetworks[i].ssid == currentSSID
+        )
+        {
+            currentFound =
+                true;
+        }
+    }
+
+
+    if (
+        !currentFound
+    )
+    {
+        html +=
+            "<option value='' selected disabled>"
+            "Bitte WLAN wählen"
+            "</option>";
+    }
+
+
+    // =========================================================================
     // Netzwerke
     // =========================================================================
 
@@ -1262,31 +1520,7 @@ String ConfigWebServer::wifiNetworkOptions()
         // ---------------------------------------------------------------------
 
         String escapedSSID =
-            ssid;
-
-
-        escapedSSID.replace(
-            "&",
-            "&amp;"
-        );
-
-
-        escapedSSID.replace(
-            "\"",
-            "&quot;"
-        );
-
-
-        escapedSSID.replace(
-            "<",
-            "&lt;"
-        );
-
-
-        escapedSSID.replace(
-            ">",
-            "&gt;"
-        );
+            htmlEscape(ssid);
 
 
         html +=
@@ -1519,38 +1753,6 @@ String ConfigWebServer::htmlPage(
         "</style>"
 
 
-        // =====================================================================
-        // JAVASCRIPT
-        // =====================================================================
-
-        "<script>"
-
-        "function selectWifi(){"
-
-            "var list="
-            "document.getElementById('wifiList');"
-
-            "var ssid="
-            "document.getElementById('ssid');"
-
-            "var hidden="
-            "document.getElementById('wifiSSIDHidden');"
-
-
-            "if(list.value){"
-
-                "ssid.value=list.value;"
-
-                "hidden.value=list.value;"
-
-            "}"
-
-        "}"
-
-
-        "</script>"
-
-
         "</head>"
 
 
@@ -1617,10 +1819,8 @@ String ConfigWebServer::htmlPage(
     // SSID
     // =========================================================================
 
-    html +=
-        "<div class='info'>"
-        "<b>SSID:</b> ";
-
+    // Ohne Verbindung klar als "gespeichert" anzeigen, damit das alte WLAN
+    // nicht wie das aktuelle aussieht.
 
     if (
         WiFi.status() ==
@@ -1628,19 +1828,33 @@ String ConfigWebServer::htmlPage(
     )
     {
         html +=
-            WiFi.SSID();
-    }
-    else if (
-        strlen(config.wifiSSID) > 0
-    )
-    {
+            "<div class='info'>"
+            "<b>SSID:</b> ";
+
         html +=
-            config.wifiSSID;
+            htmlEscape(WiFi.SSID());
     }
     else
     {
         html +=
-            "keine";
+            "<div class='info'>"
+            "<b>Gespeichertes WLAN:</b> ";
+
+        if (
+            strlen(config.wifiSSID) > 0
+        )
+        {
+            html +=
+                htmlEscape(config.wifiSSID);
+
+            html +=
+                " (nicht verbunden)";
+        }
+        else
+        {
+            html +=
+                "keines";
+        }
     }
 
 
@@ -1701,6 +1915,10 @@ String ConfigWebServer::htmlPage(
     // WLAN
     // =========================================================================
 
+    html +=
+        wifiSetupMessage();
+
+
     html += F(
         "<h2>WLAN</h2>"
 
@@ -1708,14 +1926,18 @@ String ConfigWebServer::htmlPage(
         "<div class='wifiBox'>"
 
 
-        "<label>"
+        "<form action='/wifi' method='POST'>"
+
+
+        "<label for='ssid'>"
         "Gefundene WLANs"
         "</label>"
 
 
         "<select "
-        "id='wifiList' "
-        "onchange='selectWifi()'>"
+        "id='ssid' "
+        "name='ssid' "
+        "required>"
     );
 
 
@@ -1727,72 +1949,6 @@ String ConfigWebServer::htmlPage(
         "</select>"
 
 
-        "<div class='hint'>"
-
-        "Die WLANs wurden beim Start der Uhr automatisch "
-        "gescannt."
-
-        "</div>"
-
-
-        "<form action='/wifi' method='GET'>"
-
-
-        "<label>"
-        "Ausgewähltes WLAN"
-        "</label>"
-
-
-        "<input "
-        "type='text' "
-        "id='ssid' "
-        "readonly "
-        "value='"
-    );
-
-
-    // =========================================================================
-    // AKTUELLE SSID
-    // =========================================================================
-
-    if (
-        strlen(config.wifiSSID) > 0
-    )
-    {
-        html +=
-            config.wifiSSID;
-    }
-
-
-    html += F(
-        "'>"
-
-
-        // ---------------------------------------------------------------------
-        // Hidden SSID für Formular
-        // ---------------------------------------------------------------------
-
-        "<input "
-        "type='hidden' "
-        "id='wifiSSIDHidden' "
-        "name='ssid' "
-        "value='"
-    );
-
-
-    if (
-        strlen(config.wifiSSID) > 0
-    )
-    {
-        html +=
-            config.wifiSSID;
-    }
-
-
-    html += F(
-        "'>"
-
-
         "<label>"
         "Passwort"
         "</label>"
@@ -1802,14 +1958,14 @@ String ConfigWebServer::htmlPage(
         "type='password' "
         "name='password' "
         "autocomplete='new-password' "
-        "placeholder='Bereits gespeichert – leer lassen'>"
+        "maxlength='63'>"
 
 
         "<div class='hint'>"
 
-        "Wenn bereits ein Passwort gespeichert ist, "
-        "musst du es nicht erneut eingeben. "
-        "Leer lassen = bisheriges Passwort behalten."
+        "Für ein neues WLAN immer das Passwort eingeben. "
+        "Nur beim bereits gespeicherten WLAN kann das Feld "
+        "leer bleiben."
 
         "</div>"
 

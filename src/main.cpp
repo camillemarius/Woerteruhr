@@ -107,7 +107,8 @@ void handleConfig()
     if (configWebServer.hasConfigChanged()) {
         Serial.println("[MAIN] Konfiguration wurde geaendert");
 
-        if (swissTime.h >= 0 && swissTime.m >= 0) {
+        // Nach dem ersten Verbinden ist die NTP-Zeit evtl. noch nicht da
+        if (!swissTime.getTime()) {
             updateDisplay();
         }
 

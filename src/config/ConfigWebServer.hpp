@@ -21,6 +21,7 @@
 // WEBSERVER
 // ============================================================================
 
+// Zeit ohne Seitenaufruf, nach der die Konfiguration beendet wird
 #define WEB_TIMEOUT_MS 120000UL
 
 
@@ -32,6 +33,12 @@
 #define WIFI_PASSWORD_LENGTH 64
 
 #define MAX_WIFI_NETWORKS 20
+
+// Wartezeit, damit die Antwort noch beim Handy ankommt, bevor der
+// Verbindungsaufbau den Funkkanal des eigenen Access Points wechselt
+#define WIFI_CONNECT_DELAY_MS 1500UL
+
+#define WIFI_CONNECT_TIMEOUT_MS 25000UL
 
 
 // ============================================================================
@@ -85,6 +92,20 @@ struct WifiNetwork
     int rssi;
 
     bool secure;
+};
+
+
+// ============================================================================
+// ZUSTAND DER WLAN-EINRICHTUNG
+// ============================================================================
+
+enum class WifiSetupState : uint8_t
+{
+    Idle,
+    Requested,
+    Connecting,
+    Connected,
+    Failed
 };
 
 
@@ -204,6 +225,8 @@ private:
 
     void handleWifi();
 
+    void handleWifiState();
+
     void handleClose();
 
 
@@ -229,11 +252,34 @@ private:
     // WLAN
     // -------------------------------------------------------------------------
 
-    String wifiStatusText();
-
     String wifiStatusClass();
 
     String wifiNetworkOptions();
+
+    String wifiSetupMessage();
+
+    String connectingPage();
+
+    static String htmlEscape(
+        String text
+    );
+
+    void redirectToRoot();
+
+
+    // -------------------------------------------------------------------------
+    // Verbindungsaufbau zum neu gewählten WLAN (läuft in handle())
+    // -------------------------------------------------------------------------
+
+    bool isWifiSetupRunning() const;
+
+    void processWifiSetup();
+
+    void beginWifiSetup();
+
+    void finishWifiSetup(
+        wl_status_t status
+    );
 
 
     // -------------------------------------------------------------------------
@@ -268,6 +314,23 @@ private:
     WifiNetwork wifiNetworks[MAX_WIFI_NETWORKS];
 
     int wifiNetworkCount;
+
+
+    // -------------------------------------------------------------------------
+    // WLAN Einrichtung
+    // -------------------------------------------------------------------------
+
+    WifiSetupState wifiSetupState;
+
+    unsigned long wifiSetupTime;
+
+    String pendingSSID;
+
+    String pendingPassword;
+
+    String wifiSetupError;
+
+    bool restoreOldWifi;
 };
 
 #endif
